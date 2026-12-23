@@ -61,3 +61,5 @@ jest-results.json
 
 frontend/expo-env.d.ts
 # @end expo-cli
+# Generated code graph
+graphify-out/

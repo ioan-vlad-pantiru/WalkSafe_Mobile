@@ -4,14 +4,13 @@ from rest_framework.generics import ListAPIView, CreateAPIView, get_object_or_40
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.status import HTTP_201_CREATED
-from pydantic import BaseModel
-from openai import OpenAI
 import json
 import datetime
 import requests
 from route_backend.app import a_star_module
 
 from .models import Route
+from .route_simplifier import simplify_route
 from .serializers import RouteListSerializer, PhotoSerializer, RouteSerializer, CreateRouteSerializer
 
 
@@ -41,30 +40,17 @@ class CreateRouteView(APIView):
 
         points = json.dumps(a_star_result['routes'][0]['overview_polyline']['points'])
 
-        client = OpenAI()
-
-        completion = client.beta.chat.completions.parse(
-            model="gpt-4o",
-            messages=[
-                {"role": "system",
-                 "content": f"You must simplify the route given in JSON to have maximum 25 points. Just eliminate points that are not relevant, do not change them. The first is the longitude and the second is the latitude. Also add the additional information for walking on the route."},
-                {"role": "user",
-                 "content": points},
-            ],
-            response_format=RouteJSON,
-        )
-
-        route_from_gpt = completion.choices[0].message.parsed
+        simplified_route = simplify_route(points)
 
         new_route = Route.objects.create(
             user=request.user,
             title=title,
-            distance=route_from_gpt.distance_in_km,
-            estimated_time=datetime.timedelta(hours=int(route_from_gpt.estimated_time.hours),
-                                              minutes=int(route_from_gpt.estimated_time.minutes)),
-            maximum_elevation_degree=route_from_gpt.maximum_elevation_degree,
+            distance=simplified_route.distance_in_km,
+            estimated_time=datetime.timedelta(hours=int(simplified_route.estimated_time.hours),
+                                              minutes=int(simplified_route.estimated_time.minutes)),
+            maximum_elevation_degree=simplified_route.maximum_elevation_degree,
             description='',
-            route=json.dumps([point.dict() for point in route_from_gpt.points]),
+            route=json.dumps([point.model_dump() for point in simplified_route.points]),
             visibility=Route.PRIVATE
         )
         new_route.tags.add(*tags)
@@ -127,26 +113,3 @@ class UploadRoutePhotoAPIView(CreateAPIView):
         if self.request.user != route.user:
             raise PermissionDenied("You do not have permission to upload a photo to this route.")
         serializer.save()
-
-
-class PointJSON(BaseModel):
-    lat: str
-    long: str
-
-    def dict(self):
-        return {
-            "lat": self.lat,
-            "long": self.long
-        }
-
-
-class EstimatedTimeJSON(BaseModel):
-    hours: str
-    minutes: str
-
-
-class RouteJSON(BaseModel):
-    points: list[PointJSON]
-    distance_in_km: str
-    estimated_time: EstimatedTimeJSON
-    maximum_elevation_degree: str

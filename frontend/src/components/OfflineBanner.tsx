@@ -1,47 +1,24 @@
-import React from 'react';
-import { View, Text, StyleSheet, useColorScheme } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import { useConnectivity } from '@/context/ConnectivityProvider';
-import Colors from '@/constants/Colors';
+import React from "react";
+import { StyleSheet, Text, View } from "react-native";
+import { radius, type, useTheme } from "@/constants/theme";
+import { useConnectivity } from "@/context/ConnectivityProvider";
+import Icon from "./ui/Icon";
 
-interface OfflineBannerProps {
-  message?: string;
-}
-
-const OfflineBanner: React.FC<OfflineBannerProps> = ({ message }) => {
+const OfflineBanner: React.FC<{ message?: string }> = ({ message = "You're offline. Showing saved routes." }) => {
   const { isConnected, isInternetReachable } = useConnectivity();
-  const theme = useColorScheme() || 'light';
-
-  if (isConnected && isInternetReachable) {
-    return null;
-  }
-
+  const theme = useTheme();
+  if (isConnected && isInternetReachable) return null;
   return (
-    <View style={[styles.banner, { backgroundColor: '#f39c12' }]}>
-      <Ionicons name="cloud-offline" size={20} color="white" style={styles.icon} />
-      <Text style={styles.text}>
-        {message || 'Offline - Showing cached data'}
-      </Text>
+    <View accessibilityLiveRegion="polite" style={[styles.banner, { backgroundColor: theme.raised }]}>
+      <Icon name="offline" size={17} color={theme.danger} />
+      <Text style={[type.subhead, styles.text, { color: theme.ink }]}>{message}</Text>
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  banner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-  },
-  icon: {
-    marginRight: 8,
-  },
-  text: {
-    color: 'white',
-    fontSize: 14,
-    fontWeight: '600',
-  },
+  banner: { flexDirection: "row", alignItems: "center", gap: 10, padding: 12, borderRadius: radius.m },
+  text: { flex: 1 },
 });
 
 export default OfflineBanner;

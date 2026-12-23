@@ -1,24 +1,19 @@
 import React, { createContext, useContext, useState, ReactNode } from "react";
 
 interface UserData {
-  photo?: string;
+  photo?: string | null;
   username?: string;
   email?: string;
   statistics?: {
     routes: number;
+    public_routes: number;
+    reviews: number;
     upvotes: number;
     downvotes: number;
-    number_of_reviews: number;
+    total_distance: string | null;
+    received_reviews: number;
+    average_received_rating: string | null;
   };
-  routes?: {
-    name: string;
-    isPublic: boolean;
-  }[];
-  achievements?: {
-    name: string;
-    currentStars: number;
-    totalStars: number;
-  }[];
 }
 
 interface UserContextType {

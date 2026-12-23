@@ -60,3 +60,75 @@
 }
 
 @end
+
+@implementation SceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions
+{
+  if (![scene isKindOfClass:[UIWindowScene class]]) {
+    return;
+  }
+
+  // React Native already created this window in didFinishLaunchingWithOptions.
+  self.window = UIApplication.sharedApplication.delegate.window;
+  self.window.windowScene = (UIWindowScene *)scene;
+  [self.window makeKeyAndVisible];
+
+  [self scene:scene openURLContexts:connectionOptions.URLContexts];
+  for (NSUserActivity *userActivity in connectionOptions.userActivities) {
+    [self scene:scene continueUserActivity:userActivity];
+  }
+}
+
+// With scenes, UIKit no longer calls the app delegate for the events below,
+// but Expo modules still listen for them there.
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts
+{
+  UIApplication *application = UIApplication.sharedApplication;
+  for (UIOpenURLContext *context in URLContexts) {
+    [application.delegate application:application openURL:context.URL options:@{}];
+  }
+}
+
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)userActivity
+{
+  UIApplication *application = UIApplication.sharedApplication;
+  [application.delegate application:application
+               continueUserActivity:userActivity
+                 restorationHandler:^(NSArray<id<UIUserActivityRestoring>> *_Nullable objects) {}];
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene
+{
+  UIApplication *application = UIApplication.sharedApplication;
+  if ([application.delegate respondsToSelector:@selector(applicationDidBecomeActive:)]) {
+    [application.delegate applicationDidBecomeActive:application];
+  }
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene
+{
+  UIApplication *application = UIApplication.sharedApplication;
+  if ([application.delegate respondsToSelector:@selector(applicationWillResignActive:)]) {
+    [application.delegate applicationWillResignActive:application];
+  }
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene
+{
+  UIApplication *application = UIApplication.sharedApplication;
+  if ([application.delegate respondsToSelector:@selector(applicationWillEnterForeground:)]) {
+    [application.delegate applicationWillEnterForeground:application];
+  }
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene
+{
+  UIApplication *application = UIApplication.sharedApplication;
+  if ([application.delegate respondsToSelector:@selector(applicationDidEnterBackground:)]) {
+    [application.delegate applicationDidEnterBackground:application];
+  }
+}
+
+@end

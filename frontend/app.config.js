@@ -67,7 +67,7 @@ module.exports = {
         projectId: "717b4699-6483-4a1a-a4a5-3599b3d4b938",
       },
       MAPBOX_ACCESS_TOKEN: process.env.MAPBOX_ACCESS_TOKEN,
-      API_BASE_URL: process.env.EXPO_PUBLIC_API_URL || "http://localhost:8000/",
+      API_BASE_URL: `${(process.env.EXPO_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "")}/`,
     },
   },
 };

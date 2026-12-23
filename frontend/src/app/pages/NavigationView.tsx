@@ -1,758 +1,408 @@
-import React, { useEffect, useState, useRef } from "react";
-import {
-  View,
-  Text,
-  StyleSheet,
-  Alert,
-  useColorScheme,
-  TouchableOpacity,
-  Dimensions,
-  Animated,
-} from "react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AccessibilityInfo, Alert, Linking, StatusBar, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import type { StackScreenProps } from "@react-navigation/stack";
+import { BlurView } from "expo-blur";
 import MapboxGL from "@rnmapbox/maps";
+import * as Haptics from "expo-haptics";
+import { useKeepAwake } from "expo-keep-awake";
 import * as Location from "expo-location";
-import { Ionicons } from "@expo/vector-icons";
+import type { RootStackParamList } from "..";
+import HelpSheet from "@/components/HelpSheet";
+import { RouteLine, TrailMark } from "@/components/MapPieces";
+import Button from "@/components/ui/Button";
+import Icon, { IconName } from "@/components/ui/Icon";
+import IconButton from "@/components/ui/IconButton";
+import Sign from "@/components/ui/Sign";
+import { mapStyle, radius, signFont, type, useTheme } from "@/constants/theme";
+import { useLivePosition } from "@/hooks/useLivePosition";
+import { formatClock, formatDistance, formatDuration } from "@/utils/format";
+import { boundsOf, distanceBetween, matchToRoute, nextStepIndex, routeBearing, type Position, type RouteMatch } from "@/utils/routeProgress";
+import { Coordinates, fetchWalkingRoute, RouteStep, WalkingRoute } from "@/utils/walkingRoute";
 
-import { StackScreenProps } from "@react-navigation/stack";
-import { RootStackParamList } from "@/app";
-import Colors from "@/constants/Colors";
-import { mapboxToken } from "@/utils/apiHelper";
+const OFF_ROUTE_METERS = 40;
+const OFF_ROUTE_FIXES = 3;
+const ARRIVAL_METERS = 20;
+const WALK_POSITION = { accuracy: Location.Accuracy.BestForNavigation, distanceInterval: 3, quietMs: 6000 };
 
-const { width: SCREEN_WIDTH } = Dimensions.get("window");
+const maneuverIcon = ({ type: kind, modifier }: RouteStep): IconName => {
+  if (kind === "arrive") return "flag";
+  if (modifier === "uturn") return "uturn";
+  if (/roundabout|rotary/.test(kind)) return "roundabout";
+  if (modifier === "slight left") return "slightLeft";
+  if (modifier === "slight right") return "slightRight";
+  if (modifier.includes("left")) return "left";
+  if (modifier.includes("right")) return "right";
+  return "straight";
+};
 
-// Extended Step interface to include bearing data for maneuver arrows
-interface Step {
-  instruction: string;
-  distance: number; // in meters
-  duration: number; // in seconds
-  location: [number, number];
-  bearing_after?: number;
-  bearing_before?: number;
-  maneuverType?: string;
-  maneuverModifier?: string;
-}
+const toPosition = (c: Coordinates): Position => [c.longitude, c.latitude];
 
-type NavigationViewProps = StackScreenProps<RootStackParamList, "NavigationView">;
+const NavigationView: React.FC<StackScreenProps<RootStackParamList, "NavigationView">> = ({ route, navigation }) => {
+  const { waypoints, destinationName } = route.params;
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const largeText = useWindowDimensions().fontScale > 1.4;
+  useKeepAwake();
 
-const NAVIGATION_DISTANCE_THRESHOLD = 15; // meters
-const INITIAL_ZOOM_LEVEL = 17;
-const NAVIGATION_ZOOM_LEVEL = 18;
+  const camera = useRef<MapboxGL.Camera>(null);
+  const startedAt = useRef(Date.now());
+  const along = useRef(0);
+  const strayFixes = useRef(0);
+  const joined = useRef(false);
+  const announced = useRef(-1);
 
-const NavigationView: React.FC<NavigationViewProps> = ({ route, navigation }) => {
-  const { waypoints } = route.params;
+  const [walk, setWalk] = useState<WalkingRoute | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const { permission, coords } = useLivePosition(true, WALK_POSITION);
+  const denied = permission === "denied";
+  const here = useMemo<Position | null>(() => coords && [coords.longitude, coords.latitude], [coords]);
+  const [match, setMatch] = useState<RouteMatch | null>(null);
+  const [offRoute, setOffRoute] = useState(false);
+  const [rerouting, setRerouting] = useState(false);
+  const [arrivedAfter, setArrivedAfter] = useState<number | null>(null);
+  const [following, setFollowing] = useState(true);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [topHeight, setTopHeight] = useState(150);
+  const [bottomHeight, setBottomHeight] = useState(150);
 
-  const [steps, setSteps] = useState<Step[]>([]);
-  const [currentStepIndex, setCurrentStepIndex] = useState<number>(0);
-  const [routeGeoJSON, setRouteGeoJSON] = useState<any>(null);
+  const load = useCallback(async (points: Coordinates[]) => {
+    const next = await fetchWalkingRoute(points);
+    along.current = 0;
+    strayFixes.current = 0;
+    announced.current = -1;
+    setMatch(null);
+    setOffRoute(false);
+    setWalk(next);
+  }, []);
 
-  const [currentLocation, setCurrentLocation] = useState<[number, number] | null>(null);
-  const [heading, setHeading] = useState<number>(0);
-  const [currentSpeed, setCurrentSpeed] = useState<number>(0); // m/s
+  const loadInitial = useCallback(() => {
+    setLoadError(false);
+    load(waypoints).catch(() => setLoadError(true));
+  }, [load, waypoints]);
 
-  const [remainingStepDistance, setRemainingStepDistance] = useState<number>(0);
-  const [totalRemainingDistance, setTotalRemainingDistance] = useState<number>(0);
-  const [routeDistance, setRouteDistance] = useState<number>(0);
-  const [routeDuration, setRouteDuration] = useState<number>(0);
-  const [estimatedTimeRemaining, setEstimatedTimeRemaining] = useState<number>(0);
+  useEffect(loadInitial, [loadInitial]);
 
-  // Tracks whether the map is currently centered on the user's location
-  const [isCentered, setIsCentered] = useState<boolean>(true);
-  const [isNavigationStarted, setIsNavigationStarted] = useState<boolean>(false);
+  // Follow the walker along the route.
+  useEffect(() => {
+    if (!walk || !here || arrivedAfter !== null) return;
+    const next = matchToRoute(walk.line, here, along.current);
 
-  // Animation for instruction banner
-  const bannerAnim = useRef(new Animated.Value(0)).current;
+    if (next.offset > OFF_ROUTE_METERS) {
+      strayFixes.current += 1;
+      if (strayFixes.current >= OFF_ROUTE_FIXES || !joined.current) setOffRoute(true);
+      return;
+    }
+    strayFixes.current = 0;
+    joined.current = true;
+    along.current = next.along;
+    setOffRoute(false);
+    setMatch(next);
 
-  const mapRef = useRef<MapboxGL.Camera | null>(null);
-  const scheme = useColorScheme() || "light";
-  const themeColors = Colors[scheme];
+    const left = walk.distance - next.along;
+    const toEnd = distanceBetween(here, walk.line[walk.line.length - 1]);
+    // Some routes finish with a small loop. Standing at the destination counts.
+    if (left < ARRIVAL_METERS || (toEnd < ARRIVAL_METERS && left < 300)) {
+      setArrivedAfter((Date.now() - startedAt.current) / 1000);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    }
+  }, [here, walk, arrivedAfter]);
 
+  const progress = match?.along ?? 0;
+  const stepIndex = walk ? nextStepIndex(walk.steps, progress) : 0;
+  const step = walk?.steps[stepIndex];
+  const afterNext = walk?.steps[stepIndex + 1];
+  const remaining = walk ? Math.max(0, walk.distance - progress) : 0;
+  const secondsLeft = walk && walk.distance > 0 ? walk.duration * (remaining / walk.distance) : 0;
+  const arrived = arrivedAfter !== null;
 
   useEffect(() => {
-    if (!waypoints || waypoints.length < 2) {
-      Alert.alert("Invalid Input", "Waypoints are missing or invalid.");
-      return;
-    }
-    fetchRouteData();
-    startLocationTracking();
-    return () => {
-      stopLocationTracking();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waypoints]);
+    if (!step || offRoute || arrived || announced.current === stepIndex) return;
+    if (announced.current !== -1) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    announced.current = stepIndex;
+    AccessibilityInfo.announceForAccessibility(step.instruction);
+  }, [step, stepIndex, offRoute, arrived]);
 
-  /**
-   * Fetch route + steps from Mapbox, storing step bearings for maneuver arrows
-   */
-  const fetchRouteData = async () => {
+  const [ahead, walked] = useMemo<[Position[], Position[] | undefined]>(() => {
+    if (!walk) return [[], undefined];
+    if (!match || offRoute) return [walk.line, undefined];
+    return [
+      [match.point, ...walk.line.slice(match.segment + 1)],
+      [...walk.line.slice(0, match.segment + 1), match.point],
+    ];
+  }, [walk, match, offRoute]);
+
+  const reroute = async () => {
+    if (!here || !walk) return;
+    setRerouting(true);
+    const current: Coordinates = { longitude: here[0], latitude: here[1] };
+    // Before joining, walk to the start. After that, rejoin at the next point ahead.
+    const rest = joined.current
+      ? waypoints.filter((p, i) => i === waypoints.length - 1 || matchToRoute(walk.line, toPosition(p), along.current).along > along.current + 20)
+      : waypoints;
     try {
-      const coordinateQuery = waypoints
-        .map((wp) => `${wp.longitude}%2C${wp.latitude}`)
-        .join("%3B");
-
-      // Using overview=full for a smoother route with banner_instructions
-      const url = `https://api.mapbox.com/directions/v5/mapbox/walking/${coordinateQuery}?steps=true&banner_instructions=true&geometries=geojson&overview=full&access_token=${mapboxToken}`;
-      const response = await fetch(url);
-      const data = await response.json();
-
-      if (!data.routes || !data.routes[0]) {
-        Alert.alert("No route found", "Please check your selected waypoints.");
-        return;
-      }
-
-      const route = data.routes[0];
-
-      // Flatten steps from each leg
-      const stepsData: Step[] = route.legs.flatMap((leg: any) =>
-        leg.steps.map((step: any) => ({
-          instruction: step.maneuver.instruction,
-          distance: step.distance,
-          duration: step.duration,
-          location: step.maneuver.location,
-          bearing_after: step.maneuver?.bearing_after || 0,
-          bearing_before: step.maneuver?.bearing_before || 0,
-          maneuverType: step.maneuver?.type || "turn",
-          maneuverModifier: step.maneuver?.modifier || "",
-        }))
-      );
-      setSteps(stepsData);
-      setRouteDistance(route.distance);
-      setRouteDuration(route.duration);
-      setTotalRemainingDistance(route.distance);
-      setEstimatedTimeRemaining(route.duration);
-
-      // Build route geometry
-      const routeGeoJsonData = {
-        type: "FeatureCollection",
-        features: [
-          {
-            type: "Feature",
-            geometry: route.geometry,
-            properties: {},
-          },
-        ],
-      };
-      setRouteGeoJSON(routeGeoJsonData);
-
-      // Initialize distance
-      if (stepsData.length > 0) {
-        setRemainingStepDistance(stepsData[0].distance);
-      }
-
-      // Animate banner entrance
-      Animated.spring(bannerAnim, {
-        toValue: 1,
-        useNativeDriver: true,
-        tension: 50,
-        friction: 7,
-      }).start();
-    } catch (error) {
-      console.error("Error fetching route data:", error);
-      Alert.alert("Error", "Failed to fetch navigation steps.");
+      await load([current, ...rest]);
+      setFollowing(true);
+    } catch {
+      Alert.alert("No new directions", "Check your connection and try again. The original route is still on the map.");
+    } finally {
+      setRerouting(false);
     }
   };
 
-  const startLocationTracking = async () => {
-    const { status } = await Location.requestForegroundPermissionsAsync();
-    if (status !== "granted") {
-      Alert.alert("Permission Denied", "Location access is required for navigation.");
-      return;
-    }
-
-    await Location.watchPositionAsync(
-      {
-        accuracy: Location.Accuracy.BestForNavigation,
-        timeInterval: 1000,
-        distanceInterval: 5,
+  // Turn the map along the route. Not done with the camera's `followUserLocation`,
+  // see HomePage.
+  useEffect(() => {
+    if (!following || !here || arrived) return;
+    const onRoute = walk && match && !offRoute;
+    camera.current?.setCamera({
+      centerCoordinate: onRoute ? match.point : here,
+      heading: onRoute ? routeBearing(walk.line, match) : undefined,
+      zoomLevel: 17.3,
+      pitch: 50,
+      padding: {
+        paddingTop: topHeight + insets.top + 160,
+        paddingBottom: bottomHeight + 20,
+        paddingLeft: 0,
+        paddingRight: 0,
       },
-      (location) => {
-        const userLoc: [number, number] = [
-          location.coords.longitude,
-          location.coords.latitude,
-        ];
-        setCurrentLocation(userLoc);
-        setHeading(location.coords.heading || 0);
-        setCurrentSpeed(location.coords.speed || 0);
+      animationMode: "linearTo",
+      animationDuration: 900,
+    });
+  }, [following, here, match, offRoute, walk, arrived, topHeight, bottomHeight, insets.top]);
 
-        if (isCentered && isNavigationStarted) {
-          rotateCamera(userLoc, location.coords.heading || 0);
-        }
-        updateDistances(userLoc);
-      }
-    );
+  const showOverview = () => {
+    if (!walk) return;
+    setFollowing(false);
+    camera.current?.setCamera({
+      bounds: boundsOf(walk.line),
+      heading: 0,
+      pitch: 0,
+      padding: {
+        paddingTop: topHeight + insets.top + 70,
+        paddingBottom: bottomHeight + 30,
+        paddingLeft: 50,
+        paddingRight: 70,
+      },
+      animationMode: "easeTo",
+      animationDuration: 600,
+    });
   };
 
-  const stopLocationTracking = () => {
-    // If using watchPositionAsync, store the subscription and remove it if needed.
-  };
+  const confirmEnd = () =>
+    Alert.alert("End this walk?", "Directions will stop.", [
+      { text: "Keep walking", style: "cancel" },
+      { text: "End walk", style: "destructive", onPress: () => navigation.goBack() },
+    ]);
 
-  const rotateCamera = (location: [number, number], headingValue: number) => {
-    if (mapRef.current) {
-      mapRef.current.setCamera({
-        centerCoordinate: location,
-        heading: headingValue,
-        pitch: 60,             // tilt for a 3D perspective (Google Maps style)
-        zoomLevel: isNavigationStarted ? NAVIGATION_ZOOM_LEVEL : INITIAL_ZOOM_LEVEL,
-        animationDuration: 500,
-      });
-    }
-  };
+  const finish = () => navigation.reset({ index: 0, routes: [{ name: "Home" }] });
 
-  const updateDistances = (userLocation: [number, number]) => {
-    if (steps.length === 0) return;
-    
-    const nextStep = steps[currentStepIndex];
-    const dist = calculateDistance(userLocation, nextStep.location);
-    setRemainingStepDistance(dist);
-
-    // Calculate total remaining distance
-    let totalRemaining = dist;
-    for (let i = currentStepIndex + 1; i < steps.length; i++) {
-      totalRemaining += steps[i].distance;
-    }
-    setTotalRemainingDistance(totalRemaining);
-
-    // Update estimated time (assuming average walking speed of 1.4 m/s)
-    const avgSpeed = currentSpeed > 0.5 ? currentSpeed : 1.4;
-    setEstimatedTimeRemaining(totalRemaining / avgSpeed);
-
-    if (dist < NAVIGATION_DISTANCE_THRESHOLD) {
-      handleNextStep();
-    }
-  };
-
-  const handleNextStep = () => {
-    if (currentStepIndex >= steps.length - 1) {
-      Alert.alert(
-        "Destination Reached", 
-        "You have arrived at your destination!",
-        [
-          { text: "End Navigation", onPress: () => navigation.goBack() }
-        ]
+  const renderSign = () => {
+    if (loadError) {
+      return (
+        <View style={styles.signBlock}>
+          <Text style={[styles.message, { color: theme.signText }]}>Directions didn't load</Text>
+          <Button title="Try again" kind="quiet" icon="reroute" onPress={loadInitial} />
+        </View>
       );
-      return;
     }
-    const nextIndex = currentStepIndex + 1;
-    setCurrentStepIndex(nextIndex);
-    setRemainingStepDistance(steps[nextIndex].distance);
-
-    // Animate instruction change
-    Animated.sequence([
-      Animated.timing(bannerAnim, {
-        toValue: 0,
-        duration: 150,
-        useNativeDriver: true,
-      }),
-      Animated.spring(bannerAnim, {
-        toValue: 1,
-        useNativeDriver: true,
-        tension: 50,
-        friction: 7,
-      }),
-    ]).start();
-  };
-
-  const calculateDistance = (loc1: [number, number], loc2: [number, number]) => {
-    const R = 6371e3; // Earth's radius in meters
-    const φ1 = (loc1[1] * Math.PI) / 180;
-    const φ2 = (loc2[1] * Math.PI) / 180;
-    const Δφ = ((loc2[1] - loc1[1]) * Math.PI) / 180;
-    const Δλ = ((loc2[0] - loc1[0]) * Math.PI) / 180;
-
-    const a =
-      Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
-      Math.cos(φ1) * Math.cos(φ2) *
-        Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c; 
-  };
-
-  const formatDuration = (totalSeconds: number): string => {
-    const hours = Math.floor(totalSeconds / 3600);
-    const minutes = Math.floor((totalSeconds % 3600) / 60);
-    
-    if (hours > 0) {
-      return `${hours}h ${minutes}m`;
+    if (denied) {
+      return (
+        <View style={styles.signBlock}>
+          <Text style={[styles.message, { color: theme.signText }]}>Turn on location to get directions</Text>
+          <Button title="Open Settings" kind="quiet" onPress={() => Linking.openSettings()} />
+        </View>
+      );
     }
-    return `${minutes} min`;
-  };
-
-  const formatDistance = (meters: number): string => {
-    if (meters >= 1000) {
-      return `${(meters / 1000).toFixed(1)} km`;
+    if (!walk || !step || !here) {
+      return (
+        <Text style={[styles.message, { color: theme.signText }]}>
+          {walk ? "Finding where you are…" : "Loading directions…"}
+        </Text>
+      );
     }
-    return `${Math.round(meters)} m`;
-  };
-
-  const formatStepDistance = (meters: number): string => {
-    if (meters >= 1000) {
-      return `In ${(meters / 1000).toFixed(1)} km`;
+    if (offRoute) {
+      const offset = matchToRoute(walk.line, here, along.current).offset;
+      return (
+        <View style={styles.signBlock}>
+          <Text accessibilityLiveRegion="assertive" style={[styles.message, { color: theme.signText }]}>
+            You're {formatDistance(offset)} from the route
+          </Text>
+          <Button
+            title={joined.current ? "Guide me back" : "Guide me to the start"}
+            kind="trail"
+            icon="reroute"
+            loading={rerouting}
+            onPress={reroute}
+          />
+        </View>
+      );
     }
-    if (meters > 100) {
-      return `In ${Math.round(meters / 50) * 50} m`;
-    }
-    if (meters > 50) {
-      return `In ${Math.round(meters / 10) * 10} m`;
-    }
-    return `Now`;
-  };
-
-  const startNavigation = () => {
-    setIsNavigationStarted(true);
-    if (currentLocation && mapRef.current) {
-      rotateCamera(currentLocation, heading);
-    }
-  };
-
-  const recenterCamera = () => {
-    if (!currentLocation || !mapRef.current) return;
-    rotateCamera(currentLocation, heading);
-    setIsCentered(true);
-  };
-
-  const endNavigation = () => {
-    Alert.alert(
-      "End Navigation", 
-      "Are you sure you want to stop navigation?",
-      [
-        { text: "Cancel", style: "cancel" },
-        { 
-          text: "End", 
-          style: "destructive",
-          onPress: () => navigation.goBack() 
-        }
-      ]
+    return (
+      <>
+        <View style={styles.turn} accessible accessibilityLabel={`In ${formatDistance(step.at - progress)}, ${step.instruction}`}>
+          <Icon name={maneuverIcon(step)} size={50} color={theme.signText} weight="bold" />
+          <View style={styles.grow}>
+            <Text maxFontSizeMultiplier={1.3} numberOfLines={1} style={[styles.distance, { color: theme.signText }]}>
+              {formatDistance(step.at - progress)}
+            </Text>
+            <Text maxFontSizeMultiplier={1.5} numberOfLines={3} style={[styles.instruction, { color: theme.signText }]}>
+              {step.instruction}
+            </Text>
+          </View>
+        </View>
+        {afterNext && (
+          <View style={[styles.then, { borderTopColor: theme.signLine }]}>
+            <Text style={[type.subhead, { color: theme.signTextMuted }]}>Then</Text>
+            <Icon name={maneuverIcon(afterNext)} size={17} color={theme.signTextMuted} />
+            <Text numberOfLines={1} style={[type.subhead, styles.grow, { color: theme.signTextMuted }]}>
+              {afterNext.instruction}
+            </Text>
+          </View>
+        )}
+      </>
     );
-  };
-
-  // Get maneuver icon name based on instruction type
-  const getManeuverIcon = (step: Step): string => {
-    if (!step) return "arrow-up";
-
-    const type = step.maneuverType?.toLowerCase() || "";
-    const modifier = step.maneuverModifier?.toLowerCase() || "";
-
-    // Arrival
-    if (type === "arrive") {
-      return "flag";
-    }
-
-    // Depart
-    if (type === "depart") {
-      return "navigate";
-    }
-
-    // U-turn
-    if (modifier.includes("uturn")) {
-      return "return-down-back";
-    }
-
-    // Sharp left
-    if (modifier === "sharp left") {
-      return "arrow-back";
-    }
-
-    // Sharp right
-    if (modifier === "sharp right") {
-      return "arrow-forward";
-    }
-
-    // Left turns
-    if (modifier.includes("left")) {
-      return "arrow-back";
-    }
-
-    // Right turns
-    if (modifier.includes("right")) {
-      return "arrow-forward";
-    }
-
-    // Straight
-    if (modifier.includes("straight") || type === "continue") {
-      return "arrow-up";
-    }
-
-    // Roundabout
-    if (type.includes("roundabout") || type.includes("rotary")) {
-      return "sync";
-    }
-
-    // Default
-    return "arrow-up";
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: themeColors.background }]}>
+    <View style={[styles.fill, { backgroundColor: theme.ground }]}>
+      <StatusBar barStyle={theme.scheme === "dark" ? "light-content" : "dark-content"} />
       <MapboxGL.MapView
-        style={styles.map}
-        styleURL={
-          scheme === "dark"
-            ? "mapbox://styles/mapbox/navigation-night-v1"
-            : "mapbox://styles/mapbox/navigation-day-v1"
-        }
-        onTouchStart={() => setIsCentered(false)}
-      >
-        <MapboxGL.Camera ref={mapRef} />
-
-        {/* Show user's location on the map with heading */}
-        <MapboxGL.UserLocation
-          visible
-          showsUserHeadingIndicator
-          androidRenderMode="compass"
-        />
-
-        {/* The main route line with gradient effect */}
-        {routeGeoJSON && (
-          <MapboxGL.ShapeSource id="routeSource" shape={routeGeoJSON}>
-            {/* Outer glow */}
-            <MapboxGL.LineLayer
-              id="routeLineGlow"
-              style={{
-                lineColor: scheme === "dark" ? "#6B9DFF" : "#4A90E2",
-                lineWidth: 10,
-                lineOpacity: 0.3,
-                lineBlur: 4,
-              }}
-            />
-            {/* Main route line */}
-            <MapboxGL.LineLayer
-              id="routeLine"
-              style={{
-                lineColor: scheme === "dark" ? "#5A8DFF" : themeColors.primary,
-                lineWidth: 6,
-                lineOpacity: 1,
-                lineCap: "round",
-                lineJoin: "round",
-              }}
-            />
-          </MapboxGL.ShapeSource>
-        )}
-
-        {/* Start marker */}
-        <MapboxGL.PointAnnotation
-          id="start"
-          coordinate={[waypoints[0].longitude, waypoints[0].latitude]}
-        >
-          <View style={[styles.startMarkerInner, { backgroundColor: themeColors.primary }]}>
-            <Ionicons name="location" size={16} color={themeColors.buttonText} />
-          </View>
-        </MapboxGL.PointAnnotation>
-
-        {/* End marker */}
-        <MapboxGL.PointAnnotation
-          id="end"
-          coordinate={[
-            waypoints[waypoints.length - 1].longitude,
-            waypoints[waypoints.length - 1].latitude,
-          ]}
-        >
-          <View style={[styles.destinationMarkerInner, { backgroundColor: themeColors.secondary }]}>
-            <Ionicons name="flag" size={20} color={themeColors.buttonText} />
-          </View>
-        </MapboxGL.PointAnnotation>
-      </MapboxGL.MapView>
-
-      {/* TOP INSTRUCTION BANNER - Google Maps style */}
-      {steps.length > 0 && (
-        <Animated.View 
-          style={[
-            styles.topBanner, 
-            { 
-              backgroundColor: scheme === "dark" ? "#1E1E1E" : "#FFFFFF",
-              transform: [
-                {
-                  translateY: bannerAnim.interpolate({
-                    inputRange: [0, 1],
-                    outputRange: [-100, 0],
-                  }),
-                },
-              ],
-            }
-          ]}
-        >
-          {/* Main instruction row */}
-          <View style={styles.mainInstructionRow}>
-            {/* Large maneuver icon */}
-            <View style={[styles.maneuverIconContainer, { backgroundColor: themeColors.primary }]}>
-              <Ionicons
-                name={getManeuverIcon(steps[currentStepIndex]) as any}
-                size={32}
-                color={themeColors.buttonText}
-              />
-            </View>
-
-            {/* Instruction text and distance */}
-            <View style={styles.instructionTextContainer}>
-              <Text style={[styles.distanceText, { color: themeColors.primary }]}>
-                {formatStepDistance(remainingStepDistance)}
-              </Text>
-              <Text style={[styles.instructionText, { color: themeColors.text }]} numberOfLines={2}>
-                {steps[currentStepIndex]?.instruction || "Loading..."}
-              </Text>
-            </View>
-          </View>
-
-          {/* Next step preview (if exists) */}
-          {steps[currentStepIndex + 1] && (
-            <View style={[styles.nextStepPreview, { borderTopColor: themeColors.border }]}>
-              <Text style={[styles.thenLabel, { color: themeColors.textLight }]}>Then</Text>
-              <Ionicons
-                name={getManeuverIcon(steps[currentStepIndex + 1]) as any}
-                size={18}
-                color={themeColors.textLight}
-                style={{ marginRight: 8 }}
-              />
-              <Text 
-                style={[styles.nextStepText, { color: themeColors.textLight }]} 
-                numberOfLines={1}
-              >
-                {steps[currentStepIndex + 1].instruction}
-              </Text>
-            </View>
-          )}
-        </Animated.View>
-      )}
-
-      {/* BOTTOM CONTROL BAR - Google Maps style */}
-      <View style={[styles.bottomBar, { backgroundColor: scheme === "dark" ? "#1E1E1E" : "#FFFFFF" }]}>
-        {/* ETA and Distance */}
-        <View style={styles.etaContainer}>
-          <Text style={[styles.etaTime, { color: themeColors.primary }]}>
-            {formatDuration(estimatedTimeRemaining)}
-          </Text>
-          <Text style={[styles.etaDistance, { color: themeColors.textLight }]}>
-            {formatDistance(totalRemainingDistance)}
-          </Text>
-        </View>
-
-        {/* Control buttons */}
-        <View style={styles.controlButtons}>
-          {/* Recenter button */}
-          {!isCentered && (
-            <TouchableOpacity 
-              onPress={recenterCamera} 
-              style={[styles.controlButton, { backgroundColor: themeColors.primary }]}
-            >
-              <Ionicons name="navigate" size={24} color={themeColors.buttonText} />
-            </TouchableOpacity>
-          )}
-
-          {/* Start/Stop navigation button */}
-          {!isNavigationStarted ? (
-            <TouchableOpacity 
-              onPress={startNavigation}
-              style={[styles.startButton, { backgroundColor: themeColors.primary }]}
-            >
-              <Ionicons name="play" size={20} color={themeColors.buttonText} />
-              <Text style={[styles.startButtonText, { color: themeColors.buttonText }]}>
-                Start
-              </Text>
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity 
-              onPress={endNavigation}
-              style={[styles.controlButton, { backgroundColor: themeColors.error }]}
-            >
-              <Ionicons name="close" size={24} color={themeColors.buttonText} />
-            </TouchableOpacity>
-          )}
-        </View>
-      </View>
-
-      {/* Overview button (top-right) */}
-      <TouchableOpacity 
-        style={[styles.overviewButton, { backgroundColor: scheme === "dark" ? "#1E1E1E" : "#FFFFFF" }]}
-        onPress={() => {
-          if (mapRef.current && routeGeoJSON) {
-            // Zoom out to show entire route
-            setIsCentered(false);
-            setIsNavigationStarted(false);
-          }
+        style={styles.fill}
+        styleURL={mapStyle[theme.scheme]}
+        scaleBarEnabled={false}
+        logoPosition={{ bottom: bottomHeight + 6, left: 12 }}
+        attributionPosition={{ bottom: bottomHeight + 6, left: 100 }}
+        onCameraChanged={(state) => {
+          if (state.gestures.isGestureActive) setFollowing(false);
         }}
       >
-        <Ionicons name="resize-outline" size={20} color={themeColors.text} />
-      </TouchableOpacity>
+        <MapboxGL.Camera
+          ref={camera}
+          defaultSettings={{ centerCoordinate: toPosition(waypoints[0]), zoomLevel: 16 }}
+        />
+        {walk && <RouteLine line={ahead} walked={walked} />}
+        {/* Far ahead it would only stick to the horizon, behind the sign. */}
+        {(!following || remaining < 500) && (
+          <TrailMark id="destination" coordinate={toPosition(waypoints[waypoints.length - 1])} />
+        )}
+        {!denied && <MapboxGL.LocationPuck puckBearing="course" puckBearingEnabled />}
+      </MapboxGL.MapView>
+
+      <BlurView
+        pointerEvents="none"
+        intensity={30}
+        tint={theme.scheme === "dark" ? "dark" : "light"}
+        style={[styles.statusBar, { height: insets.top }]}
+      />
+
+      {!arrived && (
+        <View
+          style={[styles.top, { top: insets.top + 4 }]}
+          onLayout={(e) => setTopHeight(Math.round(e.nativeEvent.layout.height))}
+        >
+          <Sign style={[styles.lifted, { shadowOpacity: theme.shadow + 0.1 }]}>{renderSign()}</Sign>
+        </View>
+      )}
+
+      {!arrived && (
+        <View style={[styles.side, { bottom: bottomHeight + 14 }]}>
+          {walk && <IconButton floating icon="overview" label="Show the whole route" onPress={showOverview} />}
+          {!following && (
+            <IconButton floating icon="locationActive" label="Follow my position" onPress={() => setFollowing(true)} />
+          )}
+        </View>
+      )}
+
+      <View
+        style={[
+          styles.bottom,
+          { backgroundColor: theme.ground, paddingBottom: insets.bottom + 8, shadowOpacity: theme.shadow },
+        ]}
+        onLayout={(e) => setBottomHeight(Math.round(e.nativeEvent.layout.height))}
+      >
+        {arrived ? (
+          <View style={styles.arrived}>
+            <Sign>
+              <Text accessibilityLiveRegion="assertive" style={[type.subhead, { color: theme.signTextMuted }]}>
+                You've arrived
+              </Text>
+              <Text numberOfLines={2} style={[styles.message, { color: theme.signText }]}>
+                {destinationName}
+              </Text>
+            </Sign>
+            <Text style={[type.body, styles.summary, { color: theme.ink }]}>
+              You walked for {formatDuration(arrivedAfter)}.
+            </Text>
+            <Button title="Done" onPress={finish} />
+          </View>
+        ) : (
+          <>
+            <View style={largeText ? styles.etaStacked : styles.eta}>
+              <View style={!largeText && styles.grow}>
+                <Text maxFontSizeMultiplier={1.3} numberOfLines={1} style={[styles.minutes, { color: theme.ink }]}>
+                  {walk ? formatDuration(secondsLeft) : "–"}
+                </Text>
+                <Text maxFontSizeMultiplier={1.5} numberOfLines={2} style={[type.subhead, { color: theme.inkMuted }]}>
+                  {walk
+                    ? `${formatDistance(remaining)}, arriving ${formatClock(new Date(Date.now() + secondsLeft * 1000))}`
+                    : destinationName}
+                </Text>
+              </View>
+              <View style={styles.etaActions}>
+                <Button title="Help" icon="help" kind="quiet" onPress={() => setHelpOpen(true)} style={largeText && styles.grow} />
+                <Button title="End" kind="danger" onPress={confirmEnd} style={largeText && styles.grow} />
+              </View>
+            </View>
+          </>
+        )}
+      </View>
+
+      <HelpSheet visible={helpOpen} onClose={() => setHelpOpen(false)} destinationName={destinationName} />
     </View>
   );
 };
 
-export default NavigationView;
-
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-  },
-  map: {
-    flex: 1,
-  },
-
-  /* ---------- MARKERS ---------- */
-  startMarkerInner: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 3,
-    borderColor: "#FFFFFF",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 3.84,
-    elevation: 5,
-  },
-  destinationMarkerInner: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 3,
-    borderColor: "#FFFFFF",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4.65,
-    elevation: 8,
-  },
-
-  /* ---------- TOP INSTRUCTION BANNER ---------- */
-  topBanner: {
-    position: "absolute",
-    top: 50,
-    left: 16,
-    right: 16,
-    borderRadius: 16,
-    paddingVertical: 16,
-    paddingHorizontal: 16,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 10,
-    zIndex: 999,
-  },
-  mainInstructionRow: {
+  fill: { flex: 1 },
+  grow: { flex: 1 },
+  statusBar: { position: "absolute", top: 0, left: 0, right: 0 },
+  top: { position: "absolute", left: 10, right: 10 },
+  lifted: { shadowColor: "#000", shadowOffset: { width: 0, height: 5 }, shadowRadius: 12, elevation: 8 },
+  signBlock: { gap: 12 },
+  message: { fontFamily: signFont.bold, fontSize: 24, lineHeight: 30 },
+  turn: { flexDirection: "row", alignItems: "center", gap: 16 },
+  distance: { fontFamily: signFont.heavy, fontSize: 42, lineHeight: 50, paddingTop: 4, marginBottom: -2 },
+  instruction: { fontFamily: signFont.bold, fontSize: 20, lineHeight: 25 },
+  then: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 8,
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  maneuverIconContainer: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: "center",
-    justifyContent: "center",
-    marginRight: 16,
-  },
-  instructionTextContainer: {
-    flex: 1,
-  },
-  distanceText: {
-    fontSize: 20,
-    fontWeight: "700",
-    marginBottom: 4,
-  },
-  instructionText: {
-    fontSize: 16,
-    fontWeight: "500",
-    lineHeight: 20,
-  },
-  nextStepPreview: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: 1,
-  },
-  thenLabel: {
-    fontSize: 13,
-    fontWeight: "500",
-    marginRight: 8,
-  },
-  nextStepText: {
-    fontSize: 13,
-    flex: 1,
-  },
-
-  /* ---------- BOTTOM CONTROL BAR ---------- */
-  bottomBar: {
+  side: { position: "absolute", right: 14, gap: 12 },
+  bottom: {
     position: "absolute",
-    bottom: 0,
     left: 0,
     right: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: 20,
-    paddingHorizontal: 20,
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
+    bottom: 0,
+    paddingTop: 14,
+    paddingHorizontal: 16,
+    borderTopLeftRadius: radius.l,
+    borderTopRightRadius: radius.l,
     shadowColor: "#000",
     shadowOffset: { width: 0, height: -4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 8,
-    elevation: 15,
+    shadowRadius: 14,
+    elevation: 12,
   },
-  etaContainer: {
-    flex: 1,
-  },
-  etaTime: {
-    fontSize: 28,
-    fontWeight: "700",
-    marginBottom: 2,
-  },
-  etaDistance: {
-    fontSize: 14,
-    fontWeight: "500",
-  },
-  controlButtons: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-  },
-  controlButton: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    alignItems: "center",
-    justifyContent: "center",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 3.84,
-    elevation: 5,
-  },
-  startButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 24,
-    paddingVertical: 14,
-    borderRadius: 28,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 3.84,
-    elevation: 5,
-    gap: 8,
-  },
-  startButtonText: {
-    fontSize: 16,
-    fontWeight: "700",
-  },
-
-  /* ---------- OVERVIEW BUTTON ---------- */
-  overviewButton: {
-    position: "absolute",
-    top: 50,
-    right: 16,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: "center",
-    justifyContent: "center",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 3.84,
-    elevation: 5,
-  },
+  eta: { flexDirection: "row", alignItems: "center", gap: 8 },
+  etaStacked: { gap: 10 },
+  etaActions: { flexDirection: "row", gap: 8 },
+  minutes: { fontSize: 28, lineHeight: 34, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  arrived: { gap: 14 },
+  summary: { paddingHorizontal: 6 },
 });
+
+export default NavigationView;

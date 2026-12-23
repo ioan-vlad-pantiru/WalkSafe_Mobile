@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Image, Alert, ActivityIndicator, View } from "react-native";
+import { Image, View } from "react-native";
 import axios from "axios";
 import { refreshAccessToken } from "@/utils/apiHelper";
 import * as SecureStore from "expo-secure-store";
@@ -100,13 +100,11 @@ const FetchableImage: React.FC<FetchableImageProps> = ({
       if (newToken) {
         fetchImage(newToken, false);
       } else {
-        console.error("Failed to refresh access token.");
-        Alert.alert("Error", "Session expired. Please log in again.");
+        console.warn("Failed to refresh access token.");
         setImageSource(defaultImage);
       }
     } else {
-      console.error("Error fetching image:", error);
-      Alert.alert("Error", "Failed to fetch image.");
+      console.warn("Error fetching image:", error);
       setImageSource(defaultImage);
     }
   };
@@ -114,7 +112,7 @@ const FetchableImage: React.FC<FetchableImageProps> = ({
   return (
     <View>
       {isLoading ? (
-        <ActivityIndicator size="small" color="#0000ff" />
+        <Image source={defaultImage} style={style} resizeMode={resizeMode} />
       ) : (
         <Image source={imageSource} style={style} resizeMode={resizeMode} />
       )}
